@@ -1,1 +1,2 @@
-opencv-python>=4.9\nmss>=9.0\nnumpy>=1.26\n
+pyautogui>=0.9.54
+Flask>=3.0
