@@ -1,255 +1,244 @@
 from __future__ import annotations
 
-import json
-import logging
 import threading
 import time
-from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, messagebox
+from pathlib import Path
 
-import cv2
-import mss
-import numpy as np
+import pyautogui
+from flask import Flask, jsonify, request, send_from_directory
 
 ROOT = Path(__file__).resolve().parent
-TEMPLATE_DIR = ROOT / "token_templates"
-PRIORITY_FILE = ROOT / "token_priorities.json"
-logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(message)s")
+WEB_DIR = ROOT / "mobile"
+pyautogui.FAILSAFE = True
+pyautogui.PAUSE = 0.03
 
-PRIORITY_LABELS = {
-    "1 (Highest)": 1,
-    "2 (High)": 2,
-    "3 (Normal)": 3,
-    "4 (Low)": 4,
-    "5 (Lowest)": 5,
-    "Ignore": 99,
+DEFAULT_CONFIG = {
+    "pattern": "rectangle",
+    "step_seconds": 3.0,
+    "side_seconds": 1.0,
+    "jump": False,
+    "jump_interval": 8.0,
 }
 
-
-def load_priorities() -> dict[str, int]:
-    try:
-        raw = json.loads(PRIORITY_FILE.read_text(encoding="utf-8"))
-        return {str(k): int(v) for k, v in raw.items()}
-    except (OSError, ValueError, TypeError):
-        return {}
-
-
-def save_priorities(priorities: dict[str, int]) -> None:
-    PRIORITY_FILE.write_text(
-        json.dumps(priorities, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-
-
-class TokenScanner:
-    def __init__(self, threshold: float = 0.86):
-        self.threshold = threshold
-        TEMPLATE_DIR.mkdir(exist_ok=True)
-        self.priorities = load_priorities()
-        self.templates: list[tuple[str, np.ndarray]] = []
-        self.reload_templates()
-
-    def reload_templates(self) -> None:
-        loaded = []
-        for path in sorted(TEMPLATE_DIR.glob("*.png")):
-            image = cv2.imread(str(path), cv2.IMREAD_COLOR)
-            if image is not None and min(image.shape[:2]) >= 8:
-                loaded.append((path.stem, image))
-        self.templates = loaded
-        for name, _ in loaded:
-            self.priorities.setdefault(name, 3)
-        save_priorities(self.priorities)
-
-    def set_priority(self, name: str, priority: int) -> None:
-        self.priorities[name] = priority
-        save_priorities(self.priorities)
-
-    def scan(self):
-        if not self.templates:
-            return []
-        with mss.mss() as sct:
-            frame = cv2.cvtColor(
-                np.asarray(sct.grab(sct.monitors[1])),
-                cv2.COLOR_BGRA2BGR,
-            )
-        found = []
-        for name, template in self.templates:
-            priority = self.priorities.get(name, 3)
-            if priority == 99:
-                continue
-            h, w = template.shape[:2]
-            if h > frame.shape[0] or w > frame.shape[1]:
-                continue
-            scores = cv2.matchTemplate(frame, template, cv2.TM_CCOEFF_NORMED)
-            for _ in range(8):
-                _, score, _, (x, y) = cv2.minMaxLoc(scores)
-                if score < self.threshold:
-                    break
-                found.append((name, float(score), (x + w // 2, y + h // 2), priority))
-                x0, y0 = max(0, x - w // 2), max(0, y - h // 2)
-                x1, y1 = min(scores.shape[1] - 1, x + w // 2), min(scores.shape[0] - 1, y + h // 2)
-                cv2.rectangle(scores, (x0, y0), (x1, y1), -1, -1)
-        return sorted(found, key=lambda item: (item[3], -item[1]))[:30]
-
-
-class App(tk.Tk):
+class MacroEngine:
+    """Simple keyboard-only field pattern runner. No token/image recognition."""
     def __init__(self):
-        super().__init__()
-        self.title("BSS Macro — Token Scanner")
-        self.geometry("820x700")
-        self.minsize(720, 560)
-        self.scanner = TokenScanner()
+        self.lock = threading.RLock()
+        self.config = DEFAULT_CONFIG.copy()
         self.running = False
         self.paused = False
-        self.priority_vars: dict[str, tk.StringVar] = {}
-        self.build()
-        self.refresh_priority_list()
+        self.worker = None
+        self.status = "Ready"
 
-    def build(self):
-        root = ttk.Frame(self, padding=14)
-        root.pack(fill="both", expand=True)
-        ttk.Label(root, text="BSS MACRO", font=("Segoe UI", 20, "bold")).pack(anchor="w")
-        ttk.Label(root, text="Token recognition • customizable pickup priorities").pack(anchor="w", pady=(0, 10))
+    def configure(self, values):
+        with self.lock:
+            if self.running:
+                raise ValueError("Stop the macro before changing settings.")
+            pattern = values.get("pattern", self.config["pattern"])
+            if pattern not in ("rectangle", "zigzag", "forward-back"):
+                raise ValueError("Unknown pattern.")
+            step = max(0.5, min(15.0, float(values.get("step_seconds", self.config["step_seconds"]))))
+            side = max(0.3, min(8.0, float(values.get("side_seconds", self.config["side_seconds"]))))
+            jump = bool(values.get("jump", self.config["jump"]))
+            interval = max(2.0, min(60.0, float(values.get("jump_interval", self.config["jump_interval"]))))
+            self.config = {"pattern": pattern, "step_seconds": step, "side_seconds": side,
+                           "jump": jump, "jump_interval": interval}
+            return self.snapshot()
 
-        settings = ttk.LabelFrame(root, text="Detection settings", padding=10)
-        settings.pack(fill="x")
-        self.threshold = tk.DoubleVar(value=0.86)
-        ttk.Label(settings, text="Confidence threshold").grid(row=0, column=0, sticky="w")
-        ttk.Scale(settings, from_=0.60, to=0.99, variable=self.threshold, command=self.change).grid(row=0, column=1, sticky="ew", padx=10)
-        self.value = ttk.Label(settings, text="0.86")
-        self.value.grid(row=0, column=2)
-        settings.columnconfigure(1, weight=1)
+    def snapshot(self):
+        with self.lock:
+            return {"running": self.running, "paused": self.paused,
+                    "status": self.status, "config": self.config.copy()}
 
-        priorities = ttk.LabelFrame(root, text="Token priority (1 = highest, Ignore = never report)", padding=10)
-        priorities.pack(fill="both", expand=True, pady=(10, 0))
-        controls = ttk.Frame(priorities)
-        controls.pack(fill="x", pady=(0, 6))
-        ttk.Button(controls, text="Reload PNG templates", command=self.reload_templates).pack(side="left")
-        ttk.Button(controls, text="Save priorities", command=self.save_all_priorities).pack(side="left", padx=8)
-        self.priority_count = ttk.Label(controls, text="")
-        self.priority_count.pack(side="right")
+    def start(self):
+        with self.lock:
+            if self.running:
+                return self.snapshot()
+            self.running, self.paused = True, False
+            self.status = "Running — focus the Roblox game window"
+            self.worker = threading.Thread(target=self._run, daemon=True)
+            self.worker.start()
+            return self.snapshot()
 
-        self.priority_canvas = tk.Canvas(priorities, height=190, highlightthickness=0)
-        scrollbar = ttk.Scrollbar(priorities, orient="vertical", command=self.priority_canvas.yview)
-        self.priority_inner = ttk.Frame(self.priority_canvas)
-        self.priority_inner.bind("<Configure>", lambda _e: self.priority_canvas.configure(scrollregion=self.priority_canvas.bbox("all")))
-        self.priority_canvas.create_window((0, 0), window=self.priority_inner, anchor="nw")
-        self.priority_canvas.configure(yscrollcommand=scrollbar.set)
-        self.priority_canvas.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
+    def stop(self):
+        with self.lock:
+            self.running, self.paused = False, False
+            self.status = "Stopped"
+        self._release_keys()
+        return self.snapshot()
 
-        actions = ttk.Frame(root)
-        actions.pack(fill="x", pady=10)
-        ttk.Button(actions, text="Preview scan", command=self.preview).pack(side="left")
-        self.start_button = ttk.Button(actions, text="Start scanning", command=self.toggle)
-        self.start_button.pack(side="left", padx=8)
-        self.pause_button = ttk.Button(actions, text="Pause", command=self.pause, state="disabled")
-        self.pause_button.pack(side="left")
-        self.status = tk.StringVar(value=f"Ready • {len(self.scanner.templates)} templates loaded")
-        ttk.Label(root, textvariable=self.status).pack(anchor="w", pady=(0, 6))
-        self.log = tk.Text(root, height=10, state="disabled", wrap="word")
-        self.log.pack(fill="both", expand=True)
-        ttk.Label(root, text="F8 start/stop • F9 pause/resume • recognition only; no movement is enabled", foreground="#666").pack(anchor="w", pady=7)
-        self.bind("<F8>", lambda _e: self.toggle())
-        self.bind("<F9>", lambda _e: self.pause())
+    def toggle_pause(self):
+        with self.lock:
+            if self.running:
+                self.paused = not self.paused
+                self.status = "Paused" if self.paused else "Running"
+            return self.snapshot()
 
-    def refresh_priority_list(self):
-        for child in self.priority_inner.winfo_children():
-            child.destroy()
-        self.priority_vars.clear()
-        ttk.Label(self.priority_inner, text="Token template", width=34).grid(row=0, column=0, sticky="w", padx=4, pady=3)
-        ttk.Label(self.priority_inner, text="Priority").grid(row=0, column=1, sticky="w", padx=4, pady=3)
-        for row, (name, _image) in enumerate(self.scanner.templates, start=1):
-            ttk.Label(self.priority_inner, text=name).grid(row=row, column=0, sticky="w", padx=4, pady=2)
-            current = self.scanner.priorities.get(name, 3)
-            label = next((key for key, val in PRIORITY_LABELS.items() if val == current), "3 (Normal)")
-            variable = tk.StringVar(value=label)
-            self.priority_vars[name] = variable
-            ttk.Combobox(
-                self.priority_inner,
-                textvariable=variable,
-                values=list(PRIORITY_LABELS),
-                state="readonly",
-                width=16,
-            ).grid(row=row, column=1, sticky="w", padx=4, pady=2)
-        self.priority_count.config(text=f"{len(self.scanner.templates)} token types")
-        if not self.scanner.templates:
-            ttk.Label(self.priority_inner, text="No templates yet — add one PNG image per token in token_templates/.").grid(row=1, column=0, columnspan=2, sticky="w", padx=4, pady=8)
-
-    def save_all_priorities(self):
-        for name, variable in self.priority_vars.items():
-            self.scanner.set_priority(name, PRIORITY_LABELS[variable.get()])
-        self.logline("Token priorities saved.")
-        self.status.set("Priorities saved")
-
-    def reload_templates(self):
-        self.save_all_priorities()
-        self.scanner.reload_templates()
-        self.refresh_priority_list()
-        self.status.set(f"Loaded {len(self.scanner.templates)} token templates")
-
-    def change(self, _value=None):
-        self.scanner.threshold = self.threshold.get()
-        self.value.config(text=f"{self.threshold.get():.2f}")
-
-    def logline(self, text):
-        self.log.config(state="normal")
-        self.log.insert("end", text + "\n")
-        self.log.see("end")
-        self.log.config(state="disabled")
-
-    def preview(self):
-        self.save_all_priorities()
-        try:
-            hits = self.scanner.scan()
-            self.status.set(f"Preview • {len(hits)} candidate(s)")
-            for name, score, pos, priority in hits:
-                self.logline(f"P{priority}  {name}  confidence={score:.3f}  screen={pos}")
-            if not hits:
-                self.logline("No matches. Add PNG crops to token_templates/ or adjust the confidence threshold.")
-        except Exception as exc:
-            messagebox.showerror("Scan error", str(exc))
-
-    def toggle(self):
-        if self.running:
-            self.running = False
-            self.start_button.config(text="Start scanning")
-            self.pause_button.config(state="disabled")
-            return
-        self.save_all_priorities()
-        if not self.scanner.templates:
-            messagebox.showwarning("No templates", "Add PNG token crops to token_templates/ first.")
-            return
-        self.running = True
-        self.paused = False
-        self.start_button.config(text="Stop scanning")
-        self.pause_button.config(state="normal", text="Pause")
-        threading.Thread(target=self.loop, daemon=True).start()
-
-    def pause(self):
-        if self.running:
-            self.paused = not self.paused
-            self.pause_button.config(text="Resume" if self.paused else "Pause")
-            self.status.set("Paused" if self.paused else "Scanning")
-
-    def loop(self):
-        while self.running:
-            if self.paused:
-                time.sleep(0.15)
-                continue
+    def _release_keys(self):
+        for key in ("w", "a", "s", "d", "space"):
             try:
-                hits = self.scanner.scan()
-                for name, score, pos, priority in hits:
-                    self.after(0, self.logline, f"P{priority}  {name}  confidence={score:.3f}  screen={pos}")
-                self.after(0, self.status.set, f"Scanning • {len(hits)} candidate(s)")
-            except Exception as exc:
-                self.after(0, self.logline, f"Scanner error: {exc}")
-                self.running = False
-            time.sleep(0.3)
-        self.after(0, self.status.set, "Scanner stopped")
-        self.after(0, self.start_button.config, text="Start scanning")
+                pyautogui.keyUp(key)
+            except Exception:
+                pass
 
+    def _wait(self, seconds):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            with self.lock:
+                if not self.running:
+                    return False
+                paused = self.paused
+            if paused:
+                self._release_keys()
+                time.sleep(0.1)
+                end += 0.1
+            else:
+                time.sleep(min(0.08, max(0, end - time.monotonic())))
+        return True
+
+    def _move(self, keys, seconds):
+        with self.lock:
+            if not self.running or self.paused:
+                return self.running
+        try:
+            for key in keys:
+                pyautogui.keyDown(key)
+            return self._wait(seconds)
+        finally:
+            self._release_keys()
+
+    def _run(self):
+        last_jump = time.monotonic()
+        try:
+            while True:
+                with self.lock:
+                    if not self.running:
+                        break
+                    paused = self.paused
+                    cfg = self.config.copy()
+                if paused:
+                    time.sleep(0.1)
+                    continue
+                step, side = cfg["step_seconds"], cfg["side_seconds"]
+                if cfg["pattern"] == "rectangle":
+                    moves = [(("w",), step), (("d",), side), (("s",), step), (("d",), side)]
+                elif cfg["pattern"] == "zigzag":
+                    moves = [(("w", "a"), step), (("w", "d"), step)]
+                else:
+                    moves = [(("w",), step), (("s",), step)]
+                for keys, duration in moves:
+                    if not self._move(keys, duration):
+                        return
+                    if cfg["jump"] and time.monotonic() - last_jump >= cfg["jump_interval"]:
+                        pyautogui.press("space")
+                        last_jump = time.monotonic()
+        except pyautogui.FailSafeException:
+            with self.lock:
+                self.running, self.paused, self.status = False, False, "Stopped by mouse-corner failsafe"
+        except Exception as exc:
+            with self.lock:
+                self.running, self.paused, self.status = False, False, f"Error: {exc}"
+        finally:
+            self._release_keys()
+            with self.lock:
+                if not self.running and self.status.startswith("Running"):
+                    self.status = "Stopped"
+
+engine = MacroEngine()
+server = Flask(__name__)
+
+@server.get("/")
+def mobile_page():
+    return send_from_directory(WEB_DIR, "index.html")
+
+@server.get("/api/status")
+def api_status():
+    return jsonify(engine.snapshot())
+
+@server.post("/api/start")
+def api_start():
+    return jsonify(engine.start())
+
+@server.post("/api/stop")
+def api_stop():
+    return jsonify(engine.stop())
+
+@server.post("/api/pause")
+def api_pause():
+    return jsonify(engine.toggle_pause())
+
+@server.post("/api/config")
+def api_config():
+    try:
+        return jsonify(engine.configure(request.get_json(silent=True) or {}))
+    except (ValueError, TypeError) as exc:
+        return jsonify({"error": str(exc)}), 400
+
+class DesktopApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("BSS Macro")
+        self.geometry("520x500")
+        self.minsize(460, 430)
+        self.pattern = tk.StringVar(value=DEFAULT_CONFIG["pattern"])
+        self.step = tk.DoubleVar(value=DEFAULT_CONFIG["step_seconds"])
+        self.side = tk.DoubleVar(value=DEFAULT_CONFIG["side_seconds"])
+        self.jump = tk.BooleanVar(value=False)
+        self.jump_interval = tk.DoubleVar(value=8.0)
+        self.status = tk.StringVar(value="Ready")
+        self._build()
+        threading.Thread(target=lambda: server.run(host="0.0.0.0", port=8765, threaded=True, use_reloader=False), daemon=True).start()
+        self.after(500, self._refresh)
+
+    def _build(self):
+        frame = ttk.Frame(self, padding=18)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="BSS MACRO", font=("Segoe UI", 22, "bold")).pack(anchor="w")
+        ttk.Label(frame, text="Simple keyboard field patterns • no token scanning").pack(anchor="w", pady=(0, 16))
+        settings = ttk.LabelFrame(frame, text="Field pattern", padding=12)
+        settings.pack(fill="x")
+        ttk.Label(settings, text="Pattern").grid(row=0, column=0, sticky="w", pady=5)
+        ttk.Combobox(settings, textvariable=self.pattern, values=("rectangle", "zigzag", "forward-back"), state="readonly").grid(row=0, column=1, sticky="ew")
+        ttk.Label(settings, text="Forward/back duration (seconds)").grid(row=1, column=0, sticky="w", pady=5)
+        ttk.Spinbox(settings, from_=0.5, to=15, increment=0.5, textvariable=self.step, width=8).grid(row=1, column=1, sticky="w")
+        ttk.Label(settings, text="Side-step duration (seconds)").grid(row=2, column=0, sticky="w", pady=5)
+        ttk.Spinbox(settings, from_=0.3, to=8, increment=0.1, textvariable=self.side, width=8).grid(row=2, column=1, sticky="w")
+        ttk.Checkbutton(settings, text="Jump periodically", variable=self.jump).grid(row=3, column=0, sticky="w", pady=5)
+        ttk.Label(settings, text="Jump interval (seconds)").grid(row=4, column=0, sticky="w", pady=5)
+        ttk.Spinbox(settings, from_=2, to=60, increment=1, textvariable=self.jump_interval, width=8).grid(row=4, column=1, sticky="w")
+        settings.columnconfigure(1, weight=1)
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=14)
+        ttk.Button(buttons, text="Save settings", command=self.save).pack(side="left")
+        ttk.Button(buttons, text="Start", command=self.start).pack(side="left", padx=6)
+        ttk.Button(buttons, text="Pause / Resume", command=engine.toggle_pause).pack(side="left")
+        ttk.Button(buttons, text="Stop", command=engine.stop).pack(side="left", padx=6)
+        ttk.Label(frame, textvariable=self.status, font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=5)
+        ttk.Separator(frame).pack(fill="x", pady=10)
+        ttk.Label(frame, text="Mobile remote control", font=("Segoe UI", 12, "bold")).pack(anchor="w")
+        ttk.Label(frame, text="On the same Wi-Fi, open http://PC-IP:8765 on your phone. Find your PC IP with ipconfig.").pack(anchor="w", pady=4)
+        ttk.Label(frame, text="Keep the game focused. F8 = stop. Move mouse to top-left corner for emergency stop.").pack(anchor="w", pady=4)
+
+    def save(self):
+        try:
+            engine.configure({"pattern": self.pattern.get(), "step_seconds": self.step.get(),
+                              "side_seconds": self.side.get(), "jump": self.jump.get(),
+                              "jump_interval": self.jump_interval.get()})
+            self.status.set("Settings saved")
+        except Exception as exc:
+            messagebox.showerror("Settings", str(exc))
+
+    def start(self):
+        self.save()
+        engine.start()
+
+    def _refresh(self):
+        self.status.set(engine.snapshot()["status"])
+        self.after(500, self._refresh)
 
 if __name__ == "__main__":
-    App().mainloop()
+    app = DesktopApp()
+    app.bind("<F8>", lambda _event: engine.stop())
+    app.mainloop()
