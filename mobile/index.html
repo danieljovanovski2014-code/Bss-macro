@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#111827"><title>BSS Macro Remote</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0b1220;color:#eef2ff;font:16px system-ui,sans-serif}
+main{max-width:520px;margin:auto;padding:22px 16px 40px}.card{background:#172033;border:1px solid #2b3850;border-radius:18px;padding:18px;margin:14px 0}
+h1{margin:0;font-size:28px}p{color:#aab7ce;line-height:1.45}.status{font-weight:700;padding:10px 12px;background:#25334b;border-radius:10px}
+label{display:block;margin:14px 0 6px;color:#cbd5e1}select,input{width:100%;padding:13px;border-radius:10px;border:1px solid #40506b;background:#0f172a;color:white;font-size:16px}
+button{border:0;border-radius:12px;padding:14px 16px;font-size:16px;font-weight:700;color:white;background:#3657a6;min-height:50px}
+.buttons{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:16px}.stop{background:#a83246}.save{width:100%;margin-top:14px;background:#334155}
+small{color:#93a4bf}
+</style></head>
+<body><main>
+<h1>BSS Macro</h1><p>Mobile remote for the desktop macro. Keep your PC and phone on the same Wi-Fi.</p>
+<div class="card"><div class="status" id="status">Connecting…</div>
+<label for="pattern">Field pattern</label><select id="pattern"><option value="rectangle">Rectangle</option><option value="zigzag">Zigzag</option><option value="forward-back">Forward / back</option></select>
+<label for="step">Forward/back duration (seconds)</label><input id="step" type="number" min=".5" max="15" step=".5" value="3">
+<label for="side">Side-step duration (seconds)</label><input id="side" type="number" min=".3" max="8" step=".1" value="1">
+<label><input id="jump" type="checkbox" style="width:auto"> Jump periodically</label>
+<label for="jumpInterval">Jump interval (seconds)</label><input id="jumpInterval" type="number" min="2" max="60" value="8">
+<button class="save" onclick="save()">Save settings</button>
+<div class="buttons"><button onclick="act('/api/start')">Start</button><button onclick="act('/api/pause')">Pause / Resume</button><button class="stop" onclick="act('/api/stop')" style="grid-column:1/-1">STOP MACRO</button></div>
+</div><small>Controls the macro running on your PC; it does not run Roblox automation directly on an iPhone or Android device. Only use this remote on a trusted private Wi-Fi network.</small>
+</main>
+<script>
+async function api(path,body){const r=await fetch(path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});const d=await r.json();if(!r.ok)throw Error(d.error||'Request failed');return d}
+async function save(){try{await api('/api/config',{pattern:document.querySelector('#pattern').value,step_seconds:+document.querySelector('#step').value,side_seconds:+document.querySelector('#side').value,jump:document.querySelector('#jump').checked,jump_interval:+document.querySelector('#jumpInterval').value});refresh()}catch(e){alert(e.message)}}
+async function act(path){try{await api(path,{});refresh()}catch(e){alert(e.message)}}
+async function refresh(){try{const d=await api('/api/status');document.querySelector('#status').textContent=d.status;document.querySelector('#pattern').value=d.config.pattern;document.querySelector('#step').value=d.config.step_seconds;document.querySelector('#side').value=d.config.side_seconds;document.querySelector('#jump').checked=d.config.jump;document.querySelector('#jumpInterval').value=d.config.jump_interval}catch(e){document.querySelector('#status').textContent='Cannot reach desktop — check Wi-Fi and PC server'}}
+refresh();setInterval(refresh,1500);
+</script></body></html>
