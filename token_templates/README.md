@@ -1,0 +1,1 @@
+# Token templates\n\nAdd tightly cropped PNG images, one per token type. Match the Roblox graphics quality, resolution, and UI scale used during scanning. Keep the background around each token to a minimum.\n
