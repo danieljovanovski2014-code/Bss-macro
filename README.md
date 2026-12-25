@@ -1,31 +1,34 @@
 # BSS Macro
 
-An independent Bee Swarm Simulator token-recognition project.
+A lightweight Bee Swarm Simulator keyboard macro with a desktop runner and a mobile-friendly remote control page.
 
-## Features
-- OpenCV image-template matching for visible ability tokens.
-- Adjustable confidence threshold.
-- Per-token priority controls: 1 (Highest) through 5 (Lowest), plus Ignore.
-- Priorities are saved locally in `token_priorities.json`.
-- Preview scan, continuous scan, pause, and F8/F9 hotkeys.
+## What it does
+- Runs simple field movement patterns: rectangle, zigzag, or forward/back.
+- Configurable movement durations and optional periodic jumping.
+- Start, pause/resume, and stop controls.
+- F8 emergency stop on the desktop.
+- Mobile web remote for controlling the desktop runner over the same trusted Wi-Fi network.
 
-## Setup (Windows)
+## Windows setup
 1. Install Python 3.11 or newer.
-2. Run `py -m pip install -r requirements.txt`.
-3. Add tightly cropped PNG screenshots of ability tokens to `token_templates/`, one PNG per token type.
+2. Open a terminal in this repository.
+3. Run `py -m pip install -r requirements.txt`.
 4. Run `py main.py`.
-5. Set each token's priority in the Token priority panel and press **Save priorities**.
-6. Press **Reload PNG templates** after adding new images.
+5. Open Bee Swarm Simulator and focus the game window before pressing Start.
 
-See [TOKEN_CATALOG.md](TOKEN_CATALOG.md) for a starter checklist and priority details.
+## Mobile remote
+1. Start the macro app on the Windows PC.
+2. On the PC, open Command Prompt and run `ipconfig`.
+3. Find the PC's IPv4 address on your Wi-Fi adapter.
+4. On your phone, while connected to the same Wi-Fi, open `http://PC-IP:8765` (replace PC-IP with that address).
+5. Use the phone page to configure, start, pause, or stop the macro running on the PC.
 
-## How priorities work
-Priority 1 detections appear first; 2–5 appear progressively later. Ignore skips that token template. This changes the order of detected results, not player movement or collection behavior.
+The mobile page is a remote control, not a native Android/iOS automation app. A normal mobile browser cannot control Roblox inside another phone app. Keep the remote on a trusted private network; anyone on that network who can reach the port may be able to control the macro.
 
-## Current status and limitations
-This is an early detection-only prototype, not a complete Natro replacement. It does not yet move the character or collect tokens. The token checklist is a starter list, not a guaranteed exhaustive or current database. Detection accuracy depends on image templates, camera angle, screen resolution, UI scale, and effects; zero-error detection cannot be guaranteed.
+## Important limitations
+This is a basic timed keyboard macro, not a full Natro Macro replacement. It does not detect fields, pollen, backpack capacity, hive location, quests, or token drops, and it does not automatically return to the hive or convert pollen. Timed movement varies with game settings, camera orientation, terrain, and character speed. Test with short durations and keep the game window focused.
 
-The Reddit ranking is a community opinion from March 2024, not an authoritative token database. Do not use this project to bypass game security or interfere with other players.
+The macro sends ordinary keyboard input only. It does not read or modify Roblox memory, bypass anti-cheat, or interact with other players' accounts.
 
-## License and attribution
-This repository currently contains independently written starter code, not a copied Natro source tree. It is licensed under GPL-3.0; see [LICENSE.md](LICENSE.md). Any upstream code incorporated later must retain its original copyright notices and be identified.
+## License
+GPL-3.0; see [LICENSE.md](LICENSE.md). This rewrite does not claim to contain Natro Macro source code.
