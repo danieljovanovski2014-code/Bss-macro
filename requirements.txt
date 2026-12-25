@@ -1,0 +1,1 @@
+opencv-python>=4.9\nmss>=9.0\nnumpy>=1.26\n
